@@ -1,0 +1,340 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ==========================================
+// ENUMS (Strict Domain & Regulatory Values)
+// ==========================================
+
+enum UserRole {
+  OWNER
+  CASHIER
+  ADMIN
+  AGENCY
+}
+
+enum RecordStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+enum DrugSchedule {
+  OTC
+  H
+  H1
+}
+
+enum TransactionType {
+  RECEIPT
+  SALE
+  RETURN
+  DAMAGE
+  ADJUSTMENT
+}
+
+enum PaymentStatus {
+  PAID
+  PARTIAL
+  REFUNDED
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  CARD
+}
+
+enum ReturnDisposition {
+  RESTOCK
+  DAMAGED
+}
+
+// ==========================================
+// 1. AUTHENTICATION & TENANCY
+// ==========================================
+
+model Pharmacy {
+  pharmacyId    Int          @id @default(autoincrement()) @map("pharmacy_id")
+  pharmacyName  String       @map("pharmacy_name")
+  licenseNumber String       @unique @map("license_number")
+  address       String       @db.Text
+  contactNumber String       @map("contact_number")
+  ownerUserId   Int?         @unique @map("owner_user_id")
+  createdAt     DateTime     @default(now()) @map("created_at")
+
+  users             User[]
+  pharmacyMedicines PharmacyMedicine[]
+  stockTransactions StockTransaction[]
+  sales             Sale[]
+  notifications     Notification[]
+  auditLogs         AuditLog[]
+
+  @@map("pharmacies")
+}
+
+model User {
+  userId       Int          @id @default(autoincrement()) @map("user_id")
+  fullName     String       @map("full_name")
+  email        String       @unique
+  phone        String?
+  passwordHash String       @map("password_hash")
+  role         UserRole
+  pharmacyId   Int?         @map("pharmacy_id")
+  status       RecordStatus @default(ACTIVE)
+  createdAt    DateTime     @default(now()) @map("created_at")
+
+  pharmacy          Pharmacy?            @relation(fields: [pharmacyId], references: [pharmacyId])
+  resetTokens       PasswordResetToken[]
+  stockTransactions StockTransaction[]
+  salesAsCashier    Sale[]               @relation("CashierSales")
+  processedReturns  SaleReturn[]
+  notifications     Notification[]
+  auditLogs         AuditLog[]
+
+  @@index([pharmacyId])
+  @@map("users")
+}
+
+model PasswordResetToken {
+  tokenId   Int       @id @default(autoincrement()) @map("token_id")
+  userId    Int       @map("user_id")
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+
+  user User @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@map("password_reset_tokens")
+}
+
+// ==========================================
+// 2. MEDICINE CATALOGUE & UNITS
+// ==========================================
+
+model Medicine {
+  medicineId   Int          @id @default(autoincrement()) @map("medicine_id")
+  medicineName String       @map("medicine_name")
+  brandName    String       @map("brand_name")
+  genericName  String       @map("generic_name")
+  strength     String
+  dosageForm   String       @map("dosage_form")
+  manufacturer String
+  barcode      String?      @unique
+  drugSchedule DrugSchedule @default(OTC) @map("drug_schedule")
+
+  pharmacyMedicines PharmacyMedicine[]
+
+  @@map("medicines")
+}
+
+model PharmacyMedicine {
+  pharmacyMedicineId Int          @id @default(autoincrement()) @map("pharmacy_medicine_id")
+  pharmacyId         Int          @map("pharmacy_id")
+  medicineId         Int          @map("medicine_id")
+  baseUnit           String       @map("base_unit") 
+  reorderThreshold   Int          @map("reorder_threshold")
+  reorderQuantity    Int          @map("reorder_quantity")
+  sellingPrice       Decimal      @map("selling_price") @db.Decimal(10, 2)
+  taxRate            Decimal      @map("tax_rate") @db.Decimal(5, 2)
+  status             RecordStatus @default(ACTIVE)
+
+  pharmacy  Pharmacy        @relation(fields: [pharmacyId], references: [pharmacyId])
+  medicine  Medicine        @relation(fields: [medicineId], references: [medicineId])
+  units     MedicineUnit[]
+  batches   MedicineBatch[]
+  saleItems SaleItem[]
+
+  @@unique([pharmacyId, medicineId])
+  @@map("pharmacy_medicines")
+}
+
+model MedicineUnit {
+  unitId             Int     @id @default(autoincrement()) @map("unit_id")
+  pharmacyMedicineId Int     @map("pharmacy_medicine_id")
+  unitName           String  @map("unit_name") 
+  conversionFactor   Int     @map("conversion_factor") 
+  isDefault          Boolean @default(false) @map("is_default")
+
+  pharmacyMedicine PharmacyMedicine @relation(fields: [pharmacyMedicineId], references: [pharmacyMedicineId], onDelete: Cascade)
+
+  @@map("medicine_units")
+}
+
+// ==========================================
+// 3. BATCHES & IMMUTABLE STOCK LEDGER
+// ==========================================
+
+model MedicineBatch {
+  batchId            Int      @id @default(autoincrement()) @map("batch_id")
+  pharmacyMedicineId Int      @map("pharmacy_medicine_id")
+  batchNumber        String   @map("batch_number")
+  manufacturingDate  DateTime @map("manufacturing_date") @db.Date
+  expiryDate         DateTime @map("expiry_date") @db.Date 
+  purchasePrice      Decimal  @map("purchase_price") @db.Decimal(10, 2)
+  mrp                Decimal  @db.Decimal(10, 2)
+  receivedQuantity   Int      @map("received_quantity") 
+  availableQuantity  Int      @map("available_quantity") 
+
+  pharmacyMedicine  PharmacyMedicine   @relation(fields: [pharmacyMedicineId], references: [pharmacyMedicineId])
+  stockTransactions StockTransaction[]
+  saleItems         SaleItem[]
+  saleReturnItems   SaleReturnItem[]
+
+  @@unique([pharmacyMedicineId, batchNumber])
+  @@index([pharmacyMedicineId, expiryDate]) 
+  @@map("medicine_batches")
+}
+
+model StockTransaction {
+  transactionId   Int             @id @default(autoincrement()) @map("transaction_id")
+  pharmacyId      Int             @map("pharmacy_id")
+  batchId         Int             @map("batch_id")
+  transactionType TransactionType @map("transaction_type")
+  quantityChange  Int             @map("quantity_change") 
+  balanceAfter    Int             @map("balance_after")
+  referenceId     Int?            @map("reference_id") 
+  performedBy     Int             @map("performed_by")
+  transactionDate DateTime        @default(now()) @map("transaction_date")
+
+  pharmacy Pharmacy      @relation(fields: [pharmacyId], references: [pharmacyId])
+  batch    MedicineBatch @relation(fields: [batchId], references: [batchId])
+  user     User          @relation(fields: [performedBy], references: [userId])
+
+  @@index([pharmacyId, transactionDate])
+  @@map("stock_transactions")
+}
+
+// ==========================================
+// 4. BILLING, PAYMENTS & RETURNS
+// ==========================================
+
+model Sale {
+  saleId         Int           @id @default(autoincrement()) @map("sale_id")
+  pharmacyId     Int           @map("pharmacy_id")
+  cashierId      Int           @map("cashier_id")
+  billNumber     String        @map("bill_number")
+  saleDate       DateTime      @default(now()) @map("sale_date")
+  subtotal       Decimal       @db.Decimal(10, 2)
+  discount       Decimal       @default(0.00) @db.Decimal(10, 2)
+  taxAmount      Decimal       @map("tax_amount") @db.Decimal(10, 2)
+  grandTotal     Decimal       @map("grand_total") @db.Decimal(10, 2)
+  paymentStatus  PaymentStatus @default(PAID) @map("payment_status")
+  prescriberName String?       @map("prescriber_name") 
+  patientName    String?       @map("patient_name")    
+
+  pharmacy Pharmacy     @relation(fields: [pharmacyId], references: [pharmacyId])
+  cashier  User         @relation("CashierSales", fields: [cashierId], references: [userId])
+  items    SaleItem[]
+  payments Payment[]
+  returns  SaleReturn[]
+
+  @@unique([pharmacyId, billNumber])
+  @@index([pharmacyId, saleDate]) 
+  @@map("sales")
+}
+
+model SaleItem {
+  saleItemId         Int     @id @default(autoincrement()) @map("sale_item_id")
+  saleId             Int     @map("sale_id")
+  batchId            Int     @map("batch_id")
+  pharmacyMedicineId Int     @map("pharmacy_medicine_id")
+  quantity           Int     
+  unit               String  
+  unitPrice          Decimal @map("unit_price") @db.Decimal(10, 2)
+  taxRate            Decimal @map("tax_rate") @db.Decimal(5, 2)
+  taxAmount          Decimal @map("tax_amount") @db.Decimal(10, 2)
+  lineTotal          Decimal @map("line_total") @db.Decimal(10, 2)
+
+  sale             Sale             @relation(fields: [saleId], references: [saleId], onDelete: Cascade)
+  batch            MedicineBatch    @relation(fields: [batchId], references: [batchId])
+  pharmacyMedicine PharmacyMedicine @relation(fields: [pharmacyMedicineId], references: [pharmacyMedicineId])
+  returnItems      SaleReturnItem[]
+
+  @@map("sale_items")
+}
+
+model Payment {
+  paymentId Int           @id @default(autoincrement()) @map("payment_id")
+  saleId    Int           @map("sale_id")
+  method    PaymentMethod
+  amount    Decimal       @db.Decimal(10, 2)
+  paidAt    DateTime      @default(now()) @map("paid_at")
+
+  sale Sale @relation(fields: [saleId], references: [saleId], onDelete: Cascade)
+
+  @@map("payments")
+}
+
+model SaleReturn {
+  returnId    Int      @id @default(autoincrement()) @map("return_id")
+  saleId      Int      @map("sale_id")
+  processedBy Int      @map("processed_by")
+  reason      String   @db.Text
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  sale        Sale             @relation(fields: [saleId], references: [saleId])
+  processor   User             @relation(fields: [processedBy], references: [userId])
+  returnItems SaleReturnItem[]
+
+  @@map("sale_returns")
+}
+
+model SaleReturnItem {
+  returnItemId Int               @id @default(autoincrement()) @map("return_item_id")
+  returnId     Int               @map("return_id")
+  saleItemId   Int               @map("sale_item_id")
+  batchId      Int               @map("batch_id")
+  quantity     Int               
+  disposition  ReturnDisposition 
+
+  saleReturn SaleReturn    @relation(fields: [returnId], references: [returnId], onDelete: Cascade)
+  saleItem   SaleItem      @relation(fields: [saleItemId], references: [saleItemId])
+  batch      MedicineBatch @relation(fields: [batchId], references: [batchId])
+
+  @@map("sale_return_items")
+}
+
+// ==========================================
+// 5. NOTIFICATIONS & AUDIT LOGS
+// ==========================================
+
+model Notification {
+  notificationId Int      @id @default(autoincrement()) @map("notification_id")
+  pharmacyId     Int      @map("pharmacy_id")
+  userId         Int?     @map("user_id")
+  type           String   
+  referenceId    Int?     @map("reference_id")
+  message        String   @db.Text
+  isRead         Boolean  @default(false) @map("is_read")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  pharmacy Pharmacy @relation(fields: [pharmacyId], references: [pharmacyId])
+  user     User?    @relation(fields: [userId], references: [userId])
+
+  @@index([pharmacyId, isRead])
+  @@map("notifications")
+}
+
+model AuditLog {
+  logId      Int      @id @default(autoincrement()) @map("log_id")
+  userId     Int      @map("user_id")
+  pharmacyId Int      @map("pharmacy_id")
+  action     String   
+  entityType String   @map("entity_type")
+  entityId   Int      @map("entity_id")
+  oldValue   Json?    @map("old_value")
+  newValue   Json?    @map("new_value")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user     User     @relation(fields: [userId], references: [userId])
+  pharmacy Pharmacy @relation(fields: [pharmacyId], references: [pharmacyId])
+
+  @@index([pharmacyId, createdAt])
+  @@map("audit_logs")
+}
