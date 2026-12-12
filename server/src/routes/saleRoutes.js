@@ -243,3 +243,105 @@ router.post('/', authenticateToken, async (req, res) => {
 });
 
 export default router;
+// GET /api/sales/invoice/:billNumber - Look up a bill for returns
+router.get('/invoice/:billNumber', authenticateToken, async (req, res) => {
+  try {
+    const { billNumber } = req.params;
+    const sale = await prisma.sale.findUnique({
+      where: {
+        pharmacyId_billNumber: {
+          pharmacyId: req.user.pharmacyId,
+          billNumber: billNumber.trim()
+        }
+      },
+      include: {
+        cashier: { select: { fullName: true } },
+        items: {
+          include: {
+            pharmacyMedicine: { include: { medicine: true } },
+            batch: true,
+            returnItems: true // Include previous returns to prevent over-returning
+          }
+        },
+        payments: true
+      }
+    });
+
+    if (!sale) return res.status(404).json({ message: 'Invoice not found.' });
+    res.json(sale);
+  } catch (error) {
+    console.error('Error fetching invoice:', error);
+    res.status(500).json({ message: 'Failed to look up invoice.' });
+  }
+});
+
+// POST /api/sales/returns - Process a customer return
+router.post('/returns', authenticateToken, async (req, res) => {
+  try {
+    const pharmacyId = req.user.pharmacyId;
+    const processorId = req.user.userId || req.user.id;
+    const { saleId, reason, returnItems } = req.body;
+
+    if (!returnItems || returnItems.length === 0) {
+      return res.status(400).json({ message: 'No items selected for return.' });
+    }
+
+    const processedReturn = await prisma.$transaction(async (tx) => {
+      // 1. Create the base SaleReturn record
+      const saleReturn = await tx.saleReturn.create({
+        data: {
+          saleId: parseInt(saleId, 10),
+          processedBy: processorId,
+          reason: reason.trim() || 'Customer Return',
+        }
+      });
+
+      // 2. Process each returned item
+      for (const item of returnItems) {
+        const qty = parseInt(item.quantity, 10);
+        
+        await tx.saleReturnItem.create({
+          data: {
+            returnId: saleReturn.returnId,
+            saleItemId: item.saleItemId,
+            batchId: item.batchId,
+            quantity: qty,
+            disposition: item.disposition, // 'RESTOCK' or 'DAMAGED'
+          }
+        });
+
+        // 3. If RESTOCK, add back to inventory and log in StockTransaction
+        if (item.disposition === 'RESTOCK') {
+          const batch = await tx.medicineBatch.findUnique({
+            where: { batchId: item.batchId }
+          });
+
+          const newBalance = batch.availableQuantity + qty;
+
+          await tx.medicineBatch.update({
+            where: { batchId: item.batchId },
+            data: { availableQuantity: newBalance }
+          });
+
+          await tx.stockTransaction.create({
+            data: {
+              pharmacyId,
+              batchId: item.batchId,
+              transactionType: 'RETURN',
+              quantityChange: qty,
+              balanceAfter: newBalance,
+              referenceId: saleReturn.returnId,
+              performedBy: processorId,
+            }
+          });
+        }
+      }
+      return saleReturn;
+    });
+
+    res.status(201).json({ message: 'Return processed successfully.', returnId: processedReturn.returnId });
+  } catch (error) {
+    console.error('Return Error:', error);
+    res.status(500).json({ message: 'Failed to process return.' });
+  }
+});

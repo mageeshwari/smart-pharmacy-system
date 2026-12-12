@@ -22,7 +22,7 @@ const initialFormState = {
   receivedQuantity: '',
 };
 
-export default function MedicineCatalogue() {
+export default function MedicineCatalogue({ prefillData, onClearPrefill }) {
   const [medicines, setMedicines] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -59,6 +59,38 @@ export default function MedicineCatalogue() {
   useEffect(() => {
     fetchMedicines();
   }, []);
+  useEffect(() => {
+  if (!prefillData) return;
+
+  // Convert MM/YY or MM/YYYY from OCR into YYYY-MM-DD for the date picker
+  let formattedExpiry = '';
+  if (prefillData.expiryDate && prefillData.expiryDate !== 'Not found') {
+    const parts = prefillData.expiryDate.split(/[\/\-]/);
+    if (parts.length === 2) {
+      const month = parts[0].padStart(2, '0');
+      const rawYear = parts[1].length === 2 ? `20${parts[1]}` : parts[1];
+      if (Number(month) >= 1 && Number(month) <= 12) {
+        formattedExpiry = `${rawYear}-${month}-28`;
+      }
+    }
+  }
+
+  setFormData((prev) => ({
+    ...prev,
+    batchNumber:
+      prefillData.batchNumber && prefillData.batchNumber !== 'Not found'
+        ? prefillData.batchNumber
+        : prev.batchNumber,
+    expiryDate: formattedExpiry || prev.expiryDate,
+    receivedQuantity:
+      prefillData.quantity && prefillData.quantity !== 'Not found'
+        ? prefillData.quantity
+        : prev.receivedQuantity,
+  }));
+
+  setShowForm(true);
+  if (onClearPrefill) onClearPrefill();
+}, [prefillData, onClearPrefill]);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
